@@ -193,6 +193,8 @@ class Parser
         std::string name;
         std::vector<std::string> generics;
         std::string owner;
+        std::string ownerType;
+        std::vector<std::string> ownerGenerics;
         std::string result;
         std::string parameters;
         bool receiver = false;
@@ -285,6 +287,24 @@ class Parser
         return result + ">\n";
     }
 
+    static std::string genericArguments(const std::vector<std::string>& parameters)
+    {
+        if (parameters.empty())
+        {
+            return "";
+        }
+        std::string result = "<";
+        for (size_t i = 0; i < parameters.size(); ++i)
+        {
+            if (i != 0)
+            {
+                result += ", ";
+            }
+            result += parameters[i];
+        }
+        return result + ">";
+    }
+
     std::string typeArguments()
     {
         need("<");
@@ -371,7 +391,7 @@ class Parser
     {
         for (const DataType& data : dataTypes)
         {
-            if (data.name == name)
+            if (data.name == name.substr(0, name.find('<')))
             {
                 return &data;
             }
@@ -414,10 +434,6 @@ class Parser
         DataType data;
         data.name = name();
         data.generics = genericParameters();
-        if (isEnum && !data.generics.empty())
-        {
-            fail("generic enums are not supported yet");
-        }
         data.isEnum = isEnum;
         need("{");
         if (!isEnum)
@@ -465,17 +481,20 @@ class Parser
         dataTypes.push_back(data);
     }
 
-    void functionDeclaration(const std::string& owner = "")
+    void functionDeclaration(const std::string& owner = "",
+                             const std::vector<std::string>& ownerGenerics = {})
     {
         Function function;
         function.owner = owner;
+        function.ownerGenerics = ownerGenerics;
+        function.ownerType = owner + genericArguments(ownerGenerics);
         function.name = name();
         function.generics = genericParameters();
         if (!owner.empty() && !function.generics.empty())
         {
             fail("generic methods are not supported yet");
         }
-        implType = owner;
+        implType = function.ownerType;
         need("(");
         if (!take(")"))
         {
@@ -628,6 +647,45 @@ class Parser
         }
         return 0;
     }
+    std::string qualifiedMember(const std::string& owner, const DataType* data)
+    {
+        const std::string member = name();
+        if (data != nullptr && data->isEnum)
+        {
+            for (const Variant& variant : data->variants)
+            {
+                if (variant.name != member)
+                {
+                    continue;
+                }
+                if (!data->generics.empty() && owner.find('<') == std::string::npos)
+                {
+                    fail("generic enum construction requires explicit type arguments");
+                }
+                const std::string caseType = "typename " + owner + "::nr_case_" + member;
+                std::string payload;
+                if (variant.kind == VariantKind::Named)
+                {
+                    payload = namedConstruction(caseType, variant.fields);
+                }
+                else if (variant.kind == VariantKind::Tuple)
+                {
+                    payload = caseType + "{" + arguments() + "}";
+                }
+                else
+                {
+                    payload = caseType + "{}";
+                }
+                return owner + "{" + payload + "}";
+            }
+        }
+        if (owner == "rs_String" && member == "rs_from")
+        {
+            return "std::string";
+        }
+        return owner + "::" + member;
+    }
+
     std::string expr(int min = 1, bool allowConstruction = true)
     {
         std::string left;
@@ -725,62 +783,23 @@ class Parser
                 if (peek() == "<")
                 {
                     left += typeArguments();
-                    if (data != nullptr && !data->isEnum && allowConstruction && peek() == "{")
+                    if (take("::"))
+                    {
+                        left = qualifiedMember(left, data);
+                    }
+                    else if (data != nullptr && !data->isEnum && allowConstruction && peek() == "{")
                     {
                         left = namedConstruction(left, data->fields);
                     }
                 }
                 else
                 {
-                    const std::string member = name();
-                    if (data != nullptr && data->isEnum)
-                    {
-                        // Associated methods share this syntax with variant constructors.
-                        const Variant* variant = nullptr;
-                        for (const Variant& candidate : data->variants)
-                        {
-                            if (candidate.name == member)
-                            {
-                                variant = &candidate;
-                                break;
-                            }
-                        }
-                        if (variant != nullptr)
-                        {
-                            const std::string caseType = left + "::nr_case_" + member;
-                            std::string payload;
-                            if (variant->kind == VariantKind::Named)
-                            {
-                                payload = namedConstruction(caseType, variant->fields);
-                            }
-                            else if (variant->kind == VariantKind::Tuple)
-                            {
-                                payload = caseType + "{" + arguments() + "}";
-                            }
-                            else
-                            {
-                                payload = caseType + "{}";
-                            }
-                            left += "{" + payload + "}";
-                        }
-                        else
-                        {
-                            left += "::" + member;
-                        }
-                    }
-                    else if (left == "rs_String" && member == "rs_from")
-                    {
-                        left = "std::string";
-                    }
-                    else
-                    {
-                        left += "::" + member;
-                    }
+                    left = qualifiedMember(left, data);
                 }
             }
             else if (allowConstruction && data != nullptr && !data->isEnum && peek() == "{")
             {
-                left = namedConstruction(data->name, data->fields);
+                left = namedConstruction(left, data->fields);
             }
         }
         while (peek() == "(" || peek() == "." || peek() == "[")
@@ -858,8 +877,14 @@ class Parser
                     fail("match currently requires Enum::Variant patterns or _");
                 }
                 need("::");
+                if (peek() == "<")
+                {
+                    typeArguments();
+                    need("::");
+                }
                 const Variant& variant = findVariant(*data, name());
-                const std::string caseType = enumName + "::nr_case_" + variant.name;
+                const std::string caseType = "typename std::remove_cvref_t<decltype(" + variable +
+                                             ")>::nr_case_" + variant.name;
                 result += first ? "if (" : "else if (";
                 result += "const " + caseType + "* " + payload + " = std::get_if<" + caseType +
                           ">(&" + variable + ".nr_value)) {\n";
@@ -1294,6 +1319,46 @@ class Parser
         return out + "}\n";
     }
 
+    std::string canonicalSignature(const std::string& signature, const Function& function) const
+    {
+        if (function.ownerGenerics.empty())
+        {
+            return signature;
+        }
+        const DataType* data = findType(function.owner);
+        std::string result;
+        size_t index = 0;
+        while (index < signature.size())
+        {
+            if (std::isalpha(static_cast<unsigned char>(signature[index])) ||
+                signature[index] == '_')
+            {
+                const size_t start = index++;
+                while (index < signature.size() &&
+                       (std::isalnum(static_cast<unsigned char>(signature[index])) ||
+                        signature[index] == '_'))
+                {
+                    ++index;
+                }
+                std::string word = signature.substr(start, index - start);
+                for (size_t i = 0; i < function.ownerGenerics.size(); ++i)
+                {
+                    if (word == function.ownerGenerics[i])
+                    {
+                        word = data->generics[i];
+                        break;
+                    }
+                }
+                result += word;
+            }
+            else
+            {
+                result += signature[index++];
+            }
+        }
+        return result;
+    }
+
     std::string signature(const Function& function, bool declaration) const
     {
         std::string result;
@@ -1304,14 +1369,18 @@ class Parser
         result += function.result + " ";
         if (!declaration && !function.owner.empty())
         {
-            result += function.owner + "::";
+            result += function.ownerType + "::";
         }
         result += function.name + "(" + function.parameters + ")";
         if (function.constReceiver)
         {
             result += " const";
         }
-        return templatePrefix(function.generics) + result;
+        if (declaration)
+        {
+            return templatePrefix(function.generics) + canonicalSignature(result, function);
+        }
+        return templatePrefix(function.ownerGenerics) + templatePrefix(function.generics) + result;
     }
 
     static std::string emitFields(const std::vector<Field>& fields)
@@ -1437,19 +1506,42 @@ class Parser
             }
             else if (take("impl"))
             {
+                const std::vector<std::string> parameters = genericParameters();
                 const std::string owner = name();
+                const std::string arguments = peek() == "<" ? typeArguments() : "";
+                if (arguments != genericArguments(parameters))
+                {
+                    fail("impl currently requires each type parameter in declaration order; "
+                         "specializations are unsupported");
+                }
                 need("{");
                 while (!take("}"))
                 {
                     take("pub");
                     need("fn");
-                    functionDeclaration(owner);
+                    functionDeclaration(owner, parameters);
                 }
             }
             else
             {
                 need("fn");
                 functionDeclaration();
+            }
+        }
+        for (const Function& function : functions)
+        {
+            if (!function.owner.empty())
+            {
+                p = function.body;
+                const DataType* data = findType(function.owner);
+                if (data == nullptr)
+                {
+                    fail("impl target must be a declared struct or enum");
+                }
+                if (function.ownerGenerics.size() != data->generics.size())
+                {
+                    fail("impl type parameter count must match its target");
+                }
             }
         }
         std::string declarations = emitTypes();
@@ -1459,15 +1551,11 @@ class Parser
         {
             p = function.body;
             returnType = function.result;
-            implType = function.owner;
+            implType = function.ownerType;
             hasReceiver = function.receiver;
             if (!function.owner.empty() && findType(function.owner) == nullptr)
             {
                 fail("impl target must be a declared struct or enum");
-            }
-            if (!function.owner.empty() && !findType(function.owner)->generics.empty())
-            {
-                fail("impl blocks on generic structs are not supported yet");
             }
             if (function.owner.empty())
             {
@@ -1486,7 +1574,8 @@ class Parser
         }
         return "// Generated by no-rust. Zero-cost assumptions.\n#include <cstdint>\n#include "
                "<cstddef>\n#include <iostream>\n#include <string>\n#include <variant>\n"
-               "#include <utility>\n#include <stdexcept>\n#include <array>\n\n"
+               "#include <utility>\n#include <stdexcept>\n#include <array>\n#include "
+               "<type_traits>\n\n"
                "template<std::size_t N, typename T>\n"
                "std::array<T, N> nr_repeat(T value) {\n"
                "std::array<T, N> result{};\nresult.fill(value);\nreturn result;\n}\n\n"
